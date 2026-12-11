@@ -485,8 +485,44 @@ bool server_eval_cache::open(const std::string & dir_in, const std::string & key
     return true;
 }
 
+namespace {
+struct eval_checkpoint_selection {
+    int64_t cutoff;
+    bool endpoints;
+    const common_prompt_checkpoint * early = nullptr;
+    const common_prompt_checkpoint * late = nullptr;
+
+    eval_checkpoint_selection(const std::list<common_prompt_checkpoint> & checkpoints, int64_t cutoff, bool endpoints)
+        : cutoff(cutoff), endpoints(endpoints) {
+        if (endpoints) {
+            for (const auto & checkpoint : checkpoints) {
+                if (checkpoint.n_tokens > cutoff) {
+                    continue;
+                }
+                if (!early || checkpoint.n_tokens < early->n_tokens) {
+                    early = &checkpoint;
+                }
+                if (!late || checkpoint.n_tokens > late->n_tokens) {
+                    late = &checkpoint;
+                }
+            }
+        }
+    }
+
+    bool operator()(const common_prompt_checkpoint & checkpoint) const {
+        return endpoints ? &checkpoint == early || &checkpoint == late : checkpoint.n_tokens <= cutoff;
+    }
+};
+}
+
+size_t server_eval_cache::checkpoint_count(const std::list<common_prompt_checkpoint> & checkpoints,
+        int64_t checkpoint_tokens, bool keep_checkpoint_endpoints) {
+    return std::count_if(checkpoints.begin(), checkpoints.end(),
+            eval_checkpoint_selection(checkpoints, checkpoint_tokens, keep_checkpoint_endpoints));
+}
+
 bool server_eval_cache::can_add(const llama_tokens & tokens, const std::list<common_prompt_checkpoint> & checkpoints,
-        size_t spec_bytes, std::string & err, int64_t checkpoint_tokens, uint64_t ram_bytes) const {
+        size_t spec_bytes, std::string & err, int64_t checkpoint_tokens, uint64_t ram_bytes, bool keep_checkpoint_endpoints) const {
     if (!writable) {
         err = "the eval cache is read-only (start the server with --eval-cache-build to add entries)";
         return false;
@@ -530,8 +566,9 @@ bool server_eval_cache::can_add(const llama_tokens & tokens, const std::list<com
         // Startup reads one header at a time while all prior tokens and the JSON tree remain live.
         fits = fits && charge(1, 4 + 3 * sizeof(uint32_t) + 4 * sizeof(uint64_t) + sizeof(uint8_t)) &&
                 charge(key.size(), 1) && charge(tokens.size(), sizeof(llama_token)) && charge(spec_bytes, 1);
+        const eval_checkpoint_selection selected(checkpoints, checkpoint_tokens, keep_checkpoint_endpoints);
         for (const auto & c : checkpoints) {
-            if (c.n_tokens <= checkpoint_tokens) {
+            if (selected(c)) {
                 fits = fits && charge(1, sizeof(int64_t) + 2 * sizeof(int32_t) + 3 * sizeof(uint64_t)) &&
                         charge(c.data_tgt.size(), 1) && charge(c.data_dft.size(), 1) && charge(c.data_spec.size(), 1);
             }
@@ -560,8 +597,8 @@ bool server_eval_cache::can_add(const llama_tokens & tokens, const std::list<com
 
 bool server_eval_cache::add(const llama_tokens & tokens, const std::list<common_prompt_checkpoint> & checkpoints,
         const std::vector<uint8_t> & spec, bool has_dft, std::string & id_out, std::string & err,
-        int64_t checkpoint_tokens, uint64_t ram_bytes) {
-    if (!can_add(tokens, checkpoints, spec.size(), err, checkpoint_tokens, ram_bytes)) {
+        int64_t checkpoint_tokens, uint64_t ram_bytes, bool keep_checkpoint_endpoints) {
+    if (!can_add(tokens, checkpoints, spec.size(), err, checkpoint_tokens, ram_bytes, keep_checkpoint_endpoints)) {
         return false;
     }
     const std::string id = entry_id(tokens);
@@ -598,8 +635,8 @@ bool server_eval_cache::add(const llama_tokens & tokens, const std::list<common_
     const uint32_t version = EVAL_CACHE_FORMAT_VERSION;
     const uint32_t klen    = (uint32_t) key.size();
     const uint64_t ntok    = tokens.size();
-    const uint32_t nckpt   = (uint32_t) std::count_if(checkpoints.begin(), checkpoints.end(),
-            [checkpoint_tokens](const common_prompt_checkpoint & c) { return c.n_tokens <= checkpoint_tokens; });
+    const eval_checkpoint_selection selected(checkpoints, checkpoint_tokens, keep_checkpoint_endpoints);
+    const uint32_t nckpt   = (uint32_t) std::count_if(checkpoints.begin(), checkpoints.end(), selected);
     const uint8_t  hd      = has_dft ? 1 : 0;
 
     put(EVC_MAGIC, 4);
@@ -611,7 +648,7 @@ bool server_eval_cache::add(const llama_tokens & tokens, const std::list<common_
     put(tokens.data(), tokens.size() * sizeof(llama_token));
     put(&nckpt, sizeof(nckpt));
     for (const auto & c : checkpoints) {
-        if (c.n_tokens > checkpoint_tokens) {
+        if (!selected(c)) {
             continue;
         }
         const int64_t n    = c.n_tokens;
