@@ -179,6 +179,16 @@ static void test_open_and_roundtrip(const std::string & root) {
         // nothing beats what the slot already has
         CHECK(ec.find(seq(1, 120), 100) == -1);
         CHECK(ec.find(seq(1, 120), 99) == i_long);
+        CHECK(ec.find(seq(1, 120), 0, 60) == i_short);
+        CHECK(ec.find(seq(1, 120), 0, 49) == -1);
+        const auto original_short_bytes = ec.entries[i_short].bytes;
+        const auto original_long_bytes = ec.entries[i_long].bytes;
+        ec.entries[i_short].bytes = 50;
+        ec.entries[i_long].bytes = 1000;
+        CHECK(ec.find(seq(1, 120), 0, SIZE_MAX, 2) == i_short);
+        CHECK(ec.find(seq(1, 120), 30, SIZE_MAX, 2) == -1);
+        ec.entries[i_short].bytes = original_short_bytes;
+        ec.entries[i_long].bytes = original_long_bytes;
         // a prompt that differs inside the stored prefix does not match
         llama_tokens other = seq(1, 120);
         other[10] = 999999;
