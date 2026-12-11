@@ -125,8 +125,8 @@ file and settings.
 ## Limitations
 
 - Servers with a multimodal projector (`--mmproj`) do not use the eval cache.
-- The server only loads an entry when it covers more of the prompt than the slot already has in memory. The
-  regular RAM / disk prompt cache keeps working alongside it.
+- The server only loads an entry when it covers more of the prompt than the destination can reuse or an eligible live-prefix donor holds. The regular RAM / disk prompt cache keeps working alongside it.
+- `LLAMA_EVAL_CACHE_MAX_BYTES_PER_TOKEN` optionally limits the total on-disk entry bytes per additional prompt token saved over the best reusable resident prefix. The default of zero disables the limit. Use measurements on the deployment host to choose a limit: restore cost depends on storage, memory and device transfers as well as prompt length.
 - Requests must use `cache_prompt` (the default).
 - Temperature-0 identity holds per prompt with one request running at a time. With several slots busy at once, batches mix
   prompts, which can change the last digits of the math with or without the cache.

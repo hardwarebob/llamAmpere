@@ -5377,14 +5377,20 @@ private:
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }
 
-            // [EVALFLAG] a stored eval prompt that covers more of this prompt than the slot can reuse
-            if (eval_cache && !ret->is_processing() && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt &&
-                    task.params.eval_cache_save_at == 0 && !task.tokens.has_mtmd && !task.is_child()) {
-                eval_cache_load(*ret, task);
-            }
-
             if (!ret->is_processing()) {
-                reuse_live_prefix(*ret, task);
+                server_slot * donor = find_live_prefix(*ret, task);
+                const size_t resident = donor ? donor->prompt.tokens.size() : 0;
+                const int disk = eval_cache_candidate(*ret, task, resident);
+                if (disk >= 0) {
+                    if (!eval_cache_load(*ret, task, disk) && donor) {
+                        reuse_live_prefix(*ret, *donor);
+                    }
+                } else if (donor && !reuse_live_prefix(*ret, *donor)) {
+                    const int fallback = eval_cache_candidate(*ret, task, 0);
+                    if (fallback >= 0) {
+                        eval_cache_load(*ret, task, fallback);
+                    }
+                }
             }
 
             // [S2-BORROW] another live slot holds more of this prompt than the chosen one (default off)
@@ -5396,14 +5402,14 @@ private:
         return ret;
     }
 
-    void reuse_live_prefix(server_slot & receiver, const server_task & task) {
+    server_slot * find_live_prefix(const server_slot & receiver, const server_task & task) {
         static const bool enabled = common_get_env("LLAMA_Q4_REUSE_LIVE_PREFIX") == "1";
         if (!enabled || receiver.ctx_shared || n_swa != 0 || params_base.ctx_shift ||
                 spec || ctx_dft || !llama_kv_cow_enabled(ctx_tgt) || task.type != SERVER_TASK_TYPE_COMPLETION ||
                 !task.params.cache_prompt || task.params.eval_cache_save_at != 0 || task.is_child() ||
                 task.is_stateless() || task.tokens.has_mtmd || !receiver.prompt.tokens.empty() ||
                 task.tokens.size() >= (size_t) receiver.n_ctx || !task.params.lora.empty() || !params_base.lora_adapters.empty()) {
-            return;
+            return nullptr;
         }
 
         auto * memory = llama_get_memory(ctx_tgt);
@@ -5412,7 +5418,8 @@ private:
         for (auto & candidate : slots) {
             const size_t prefix = candidate.prompt.tokens.size();
             if (candidate.id == receiver.id || candidate.is_processing() ||
-                    candidate.prompt.tokens.has_mtmd || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
+                    candidate.prompt.tokens.has_mtmd || !candidate.lora.empty() ||
+                    prefix <= best || prefix >= task.tokens.size() ||
                     llama_memory_seq_pos_max(memory, candidate.id) != (llama_pos) prefix - 1 ||
                     candidate.prompt.tokens.get_common_prefix(task.tokens) != prefix) {
                 continue;
@@ -5420,24 +5427,27 @@ private:
             donor = &candidate;
             best = prefix;
         }
-        if (!donor) {
-            return;
-        }
+        return donor;
+    }
 
+    bool reuse_live_prefix(server_slot & receiver, server_slot & donor) {
+        const size_t n_tokens = donor.prompt.tokens.size();
         try {
             llama_state_seq_flush(ctx_tgt);
-            auto prefix = donor->prompt.clone();
-            donor->mem.seq_cp(donor->id, receiver.id, -1, -1);
+            auto prefix = donor.prompt.clone();
+            donor.mem.seq_cp(donor.id, receiver.id, -1, -1);
             if (!llama_memory_update(ctx_tgt) ||
-                    llama_memory_seq_pos_max(memory, receiver.id) != (llama_pos) best - 1) {
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), receiver.id) != (llama_pos) n_tokens - 1) {
                 throw std::runtime_error("cannot finish live prefix copy");
             }
             receiver.prompt = std::move(prefix);
             receiver.live_prefix_reused = true;
-            SLT_INF(receiver, "reused %zu live prefix tokens from slot %d\n", best, donor->id);
+            SLT_INF(receiver, "reused %zu live prefix tokens from slot %d\n", n_tokens, donor.id);
+            return true;
         } catch (const std::exception & err) {
-            SLT_WRN(receiver, "live prefix copy failed: %s; reading the full prompt\n", err.what());
+            SLT_WRN(receiver, "live prefix copy failed: %s\n", err.what());
             receiver.prompt_clear();
+            return false;
         }
     }
 
@@ -5994,9 +6004,29 @@ private:
         return best;
     }
 
+    int eval_cache_candidate(const server_slot & slot, const server_task & task, size_t resident) {
+        if (!eval_cache || task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt ||
+                task.params.eval_cache_save_at != 0 || task.tokens.has_mtmd || task.is_child()) {
+            return -1;
+        }
+        // Optional measured break-even: the maximum snapshot bytes worth reading per token avoided.
+        static const double max_bytes_per_token = [] {
+            const std::string value = common_get_env("LLAMA_EVAL_CACHE_MAX_BYTES_PER_TOKEN");
+            char * end = nullptr;
+            const double limit = std::strtod(value.c_str(), &end);
+            if (!value.empty() && (*end != '\0' || !std::isfinite(limit) || limit < 0)) {
+                SRV_WRN("%s", "invalid LLAMA_EVAL_CACHE_MAX_BYTES_PER_TOKEN; restore limit disabled\n");
+                return 0.0;
+            }
+            return limit;
+        }();
+        return eval_cache->find(task.tokens.get_tokens(), std::max(resident, eval_cache_slot_reuse(slot, task.tokens)),
+                slot.n_ctx_cap > 0 ? (size_t) slot.n_ctx_cap : SIZE_MAX, max_bytes_per_token);
+    }
+
     // [EVALFLAG] restore the longest eval-cache entry that is a prefix of the task's prompt into the slot, when it
     // covers more than the slot can already reuse. The slot's previous content goes to the prompt cache first.
-    void eval_cache_load(server_slot & slot, const server_task & task) {
+    bool eval_cache_load(server_slot & slot, const server_task & task, int idx) {
         const size_t have = eval_cache_slot_reuse(slot, task.tokens);
         const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
         uint64_t total_ram = 0, available_ram = 0;
@@ -6006,18 +6036,11 @@ private:
         const uint64_t record_budget = common_fit_eval_cache_load_bytes(available_ram, fit_ram, task.tokens.size());
         if (record_budget == 0) {
             SRV_WRN("slot %d: eval cache: restore token buffer exceeds the current RAM fit budget; using fresh prefill\n", slot.id);
-            return;
+            return false;
         }
         const llama_tokens & tokens = task.tokens.get_tokens();
         const size_t n_prompt_tokens = tokens.size() - std::count(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL);
-        const int idx = eval_cache->find(tokens, have);
-        if (idx < 0) {
-            return;
-        }
         const server_eval_cache_entry & e = eval_cache->entries[idx];
-        if (slot.n_ctx_cap > 0 && e.tokens.size() > (size_t) slot.n_ctx_cap) {
-            return; // --slot-ctx: larger than this slot's reserved context
-        }
 
         const int64_t t_start = ggml_time_us();
 
@@ -6025,11 +6048,11 @@ private:
         std::string err;
         if (!eval_cache->read_header(e.id, rec, err, record_budget)) {
             SRV_WRN("slot %d: eval cache: entry %s unusable: %s\n", slot.id, e.id.c_str(), err.c_str());
-            return;
+            return false;
         }
         if (rec.tokens != e.tokens || rec.has_dft != e.has_dft || e.has_dft != (ctx_dft != nullptr)) {
             SRV_WRN("slot %d: eval cache: entry %s does not match its index record, skipped\n", slot.id, e.id.c_str());
-            return;
+            return false;
         }
 
         if (prompt_cache && !slot.prompt.tokens.empty()) {
@@ -6059,7 +6082,7 @@ private:
             if (ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
             }
-            return;
+            return false;
         }
 
         // the slot's projector flag, as at slot init: a later image request pushes media chunks onto these tokens
@@ -6078,6 +6101,7 @@ private:
 
         SRV_INF("slot %d: eval cache: restored entry %s, %zu of %zu prompt tokens (slot could reuse %zu), %.3f MiB in %.2f ms\n",
                 slot.id, e.id.c_str(), e.tokens.size(), n_prompt_tokens, have, e.bytes / (1024.0*1024.0), (ggml_time_us() - t_start) / 1000.0);
+        return true;
     }
 
     // [EVALFLAG] builder: store the slot's state (the first n_tokens prompt tokens, already decoded) as an entry

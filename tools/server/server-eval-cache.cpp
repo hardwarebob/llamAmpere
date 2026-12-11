@@ -92,13 +92,15 @@ uint64_t server_eval_cache::total_bytes() const {
     return res;
 }
 
-int server_eval_cache::find(const llama_tokens & tokens, size_t n_min) const {
+int server_eval_cache::find(const llama_tokens & tokens, size_t n_min, size_t n_max, double max_bytes_per_token) const {
     int    best   = -1;
     size_t best_n = n_min;
     const size_t n_text = tokens.size() - std::count(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL);
     for (size_t i = 0; i < entries.size(); ++i) {
-        const auto & et = entries[i].tokens;
-        if (et.size() <= best_n || et.size() > n_text) {
+        const auto & entry = entries[i];
+        const auto & et = entry.tokens;
+        if (et.size() <= best_n || et.size() > n_text || et.size() > n_max ||
+                (max_bytes_per_token > 0 && entry.bytes / double(et.size() - n_min) > max_bytes_per_token)) {
             continue;
         }
         bool matches = true;

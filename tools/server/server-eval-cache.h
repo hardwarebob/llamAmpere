@@ -68,8 +68,9 @@ struct server_eval_cache {
 
     uint64_t total_bytes() const;
 
-    // The longest entry that prefixes the non-null tokens and is longer than `n_min`; -1 = none.
-    int find(const llama_tokens & tokens, size_t n_min) const;
+    // The longest matching prefix that fits the slot and the optional restore budget; -1 = none.
+    int find(const llama_tokens & tokens, size_t n_min, size_t n_max = SIZE_MAX,
+             double max_bytes_per_token = 0) const;
 
     std::string path_hdr(const std::string & id) const;
     std::string path_tgt(const std::string & id) const;
