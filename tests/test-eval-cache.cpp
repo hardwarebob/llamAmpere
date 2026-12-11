@@ -618,6 +618,20 @@ static void test_borrowed_checkpoints(const std::string & root) {
             ++actual;
         }
     }
+    // Keep the earliest and latest eligible checkpoints in file order, without copying payloads.
+    CHECK(server_eval_cache::checkpoint_count(checkpoints, 7, true) == 2);
+    CHECK(server_eval_cache::checkpoint_count(checkpoints, 5, true) == 1);
+    CHECK(server_eval_cache::checkpoint_count(checkpoints, 4, true) == 0);
+    allocation_probe::start(payload);
+    const bool saved_endpoints = ec.add(tokens, checkpoints, spec, true, id, err, 7, UINT64_MAX, true);
+    CHECK(allocation_probe::stop() == 0);
+    CHECK(saved_endpoints);
+    server_eval_cache_record endpoints;
+    CHECK(ec.read_header(id, endpoints, err) && endpoints.checkpoints.size() == 2);
+    if (endpoints.checkpoints.size() == 2) {
+        CHECK(endpoints.checkpoints.front().n_tokens == 5 && endpoints.checkpoints.back().n_tokens == 7);
+    }
+
     // Legacy callers that omit the cutoff still save all checkpoints.
     CHECK(ec.add(tokens, checkpoints, spec, true, id, err));
     server_eval_cache_record rec;
